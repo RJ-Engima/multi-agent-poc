@@ -1,0 +1,195 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --bg-canvas: #faf9f5;
+    --bg-sidebar: #f3f1ea;
+    --bg-surface: #ffffff;
+    --bg-surface-muted: #f5f3ec;
+    --bg-user-bubble: #efeae0;
+    --bg-hover: rgba(20, 20, 19, 0.045);
+    --bg-active: rgba(20, 20, 19, 0.075);
+
+    --ink-primary: #141413;
+    --ink-secondary: #4a4945;
+    --ink-muted: #78766f;
+
+    --border-hairline: rgba(20, 20, 19, 0.1);
+    --border-strong: rgba(20, 20, 19, 0.18);
+
+    --accent: #c96442;
+    --accent-hover: #b85635;
+    --accent-soft: rgba(201, 100, 66, 0.11);
+
+    --status-ok: #257a4b;
+    --status-ok-soft: rgba(37, 122, 75, 0.11);
+    --status-warn: #a86417;
+    --status-warn-soft: rgba(168, 100, 23, 0.12);
+    --status-err: #b8372c;
+    --status-err-soft: rgba(184, 55, 44, 0.11);
+
+    --font-sans: 'Anthropic Sans', 'Figtree', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    --font-serif: 'Anthropic Serif', 'Source Serif 4', 'Newsreader', Georgia, Cambria, serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+    color-scheme: light;
+  }
+
+  /* Claude Console Obsidian-Charcoal Dark Theme (from platform.claude.com) */
+  .dark {
+    --bg-canvas: #141413;
+    --bg-sidebar: #141413;
+    --bg-surface: #1b1b19;
+    --bg-surface-muted: #222220;
+    --bg-user-bubble: #262623;
+    --bg-hover: rgba(242, 241, 236, 0.055);
+    --bg-active: rgba(242, 241, 236, 0.095);
+
+    --ink-primary: #f2f1ec;
+    --ink-secondary: #c4c3bc;
+    --ink-muted: #84837d;
+
+    --border-hairline: rgba(255, 255, 255, 0.085);
+    --border-strong: rgba(255, 255, 255, 0.16);
+
+    --accent: #e38968;
+    --accent-hover: #ed9b7c;
+    --accent-soft: rgba(227, 137, 104, 0.14);
+
+    --status-ok: #4cc38a;
+    --status-ok-soft: rgba(76, 195, 138, 0.13);
+    --status-warn: #e5a445;
+    --status-warn-soft: rgba(229, 164, 69, 0.14);
+    --status-err: #e96c62;
+    --status-err-soft: rgba(233, 108, 98, 0.14);
+
+    color-scheme: dark;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    background-color: var(--bg-canvas);
+    color: var(--ink-primary);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.65;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: var(--font-mono);
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 1px solid var(--accent);
+    outline-offset: 1px;
+  }
+}
+
+.font-serif-editorial {
+  font-family: var(--font-serif);
+}
+
+.font-mono-code {
+  font-family: var(--font-mono);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes fadeSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes text-shimmer {
+  0% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: -100% 50%;
+  }
+}
+
+.animate-enter {
+  animation: fadeSlideUp 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.text-shimmer {
+  background: linear-gradient(
+    90deg,
+    var(--ink-muted) 0%,
+    var(--ink-muted) 38%,
+    var(--ink-primary) 50%,
+    var(--ink-muted) 62%,
+    var(--ink-muted) 100%
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: text-shimmer 2.1s linear infinite;
+}
+
+.accordion-grid {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 200ms cubic-bezier(0.16, 1, 0.3, 1), opacity 180ms ease;
+  opacity: 0;
+}
+
+.accordion-grid[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.accordion-inner {
+  overflow: hidden;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-enter,
+  .text-shimmer {
+    animation: none !important;
+    background: none;
+    color: var(--ink-secondary);
+  }
+  .accordion-grid {
+    transition: none !important;
+  }
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--ink-muted);
+}
