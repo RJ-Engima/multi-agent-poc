@@ -198,6 +198,15 @@ async def send_user_message(session_id: str, req: UserMessageReq) -> dict[str, A
     return {"ok": True, "queued": True}
 
 
+@app.post("/api/sessions/{session_id}/stop")
+async def stop_session(session_id: str) -> dict[str, bool]:
+    try:
+        await orchestrator.stop_session(session_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    return {"ok": True}
+
+
 @app.post("/api/sessions/{session_id}/compact")
 async def compact_session(session_id: str) -> dict[str, Any]:
     try:

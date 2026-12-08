@@ -16,6 +16,14 @@ import {
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { StepItem, SubagentRecord, TimelineToolCall } from '../types';
+import { MarkdownContent } from './MarkdownContent';
+
+export interface ToolCallGroup {
+  id: string;
+  summary: string;
+  response: string;
+  calls: TimelineToolCall[];
+}
 
 function formatDurationMs(ms: number): string {
   const sec = Math.max(0, Math.round(ms / 1000));
@@ -96,41 +104,49 @@ export function ToolCallRow({ tc }: { tc: TimelineToolCall }) {
   const Icon = toolIcon(tc.name);
 
   return (
-    <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface-muted)] text-[14px]">
+    <div className="text-[14px]">
       <button
         type="button"
         aria-expanded={open}
         onClick={() => setOpen((o) => !o)}
-        className="flex w-full cursor-pointer items-center justify-between gap-2 px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+        className="flex w-full cursor-pointer items-center justify-between gap-2 py-1.5 text-left text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
       >
         <div className="flex min-w-0 items-center gap-2">
           <Icon className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" />
-          <span className="font-mono-code shrink-0 font-semibold text-[var(--ink-primary)]">
-            {tc.name}
-          </span>
-          <span
-            className={`truncate ${
-              tc.status === 'running' ? 'text-shimmer' : 'text-[var(--ink-secondary)]'
-            }`}
-          >
-            {describeToolCall(tc)}
+          <span className="truncate">
+            <span className="font-mono-code font-medium text-[var(--ink-primary)]">
+              {tc.name}
+            </span>
+            <span
+              className={`ml-2 ${
+                tc.status === 'running' ? 'text-shimmer' : 'text-[var(--ink-muted)]'
+              }`}
+            >
+              {describeToolCall(tc)}
+            </span>
           </span>
         </div>
 
         <span className="font-mono-code shrink-0 text-[10px] text-[var(--ink-muted)] tabular-nums">
-          {tc.status === 'running' ? 'running…' : tc.status === 'error' ? 'error' : 'done'}
+          {tc.status === 'running'
+            ? 'running…'
+            : tc.status === 'error'
+              ? 'error'
+              : tc.status === 'stopped'
+                ? 'stopped'
+                : 'done'}
         </span>
       </button>
 
       {open && (
-        <div className="font-mono-code space-y-1 border-t border-[var(--border-hairline)] px-2.5 pt-1 pb-2 text-[14px] text-[var(--ink-muted)]">
+        <div className="font-mono-code ml-5 space-y-1 border-l border-[var(--border-hairline)] py-1 pl-3 text-[14px] text-[var(--ink-muted)]">
           {Object.keys(tc.arguments || {}).length > 0 && (
-            <pre className="max-h-36 overflow-auto whitespace-pre-wrap break-all text-[var(--ink-secondary)]">
+            <pre className="max-h-36 overflow-auto rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface-muted)] px-3 py-2 whitespace-pre-wrap break-all text-[var(--ink-secondary)]">
               {JSON.stringify(tc.arguments, null, 2)}
             </pre>
           )}
           {tc.output && (
-            <pre className="max-h-44 overflow-auto whitespace-pre-wrap break-all border-t border-[var(--border-hairline)] pt-1 text-[var(--ink-primary)]">
+            <pre className="max-h-44 overflow-auto rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface-muted)] px-3 py-2 whitespace-pre-wrap break-all text-[var(--ink-primary)]">
               {tc.output.slice(0, 1400)}
               {tc.output.length > 1400 ? '\n…[truncated]' : ''}
             </pre>
@@ -210,7 +226,7 @@ export function CoordinatorWorkBlock({
   sessionFocus,
   steps,
   thoughts,
-  toolCalls,
+  toolCallGroups,
   onInspectTraces,
 }: {
   isStreaming: boolean;
@@ -219,7 +235,7 @@ export function CoordinatorWorkBlock({
   sessionFocus: string;
   steps: StepItem[];
   thoughts: string[];
-  toolCalls: TimelineToolCall[];
+  toolCallGroups: ToolCallGroup[];
   onInspectTraces?: () => void;
 }) {
   const [thinkingOpen, setThinkingOpen] = useState(isStreaming && thoughts.length > 0);
@@ -246,17 +262,18 @@ export function CoordinatorWorkBlock({
     !isStreaming && s.status === 'in_progress' ? { ...s, status: 'done' as const } : s,
   );
   const doneSteps = normalizedSteps.filter((s) => s.status === 'done').length;
+  const toolCallCount = toolCallGroups.reduce((count, group) => count + group.calls.length, 0);
 
   return (
     <div className="space-y-2.5">
       {/* 1. Thinking Block (port 5179 ThinkingAccordion) */}
       {thoughts.length > 0 && (
-        <div className="overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface-muted)]">
+        <div>
           <button
             type="button"
             aria-expanded={thinkingOpen}
             onClick={() => setThinkingOpen((v) => !v)}
-            className="flex w-full cursor-pointer items-center justify-between px-3 py-2 text-[14px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)]"
+            className="flex w-full cursor-pointer items-center justify-between py-2 text-[14px] text-[var(--ink-secondary)] transition-colors hover:text-[var(--ink-primary)]"
           >
             <span className="inline-flex items-center gap-2 font-medium">
               <Brain
@@ -277,7 +294,7 @@ export function CoordinatorWorkBlock({
             )}
           </button>
           {thinkingOpen && (
-            <div className="space-y-2 border-t border-[var(--border-hairline)] px-3.5 pt-2 pb-3 text-[14px] leading-relaxed whitespace-pre-wrap text-[var(--ink-muted)]">
+            <div className="ml-2 space-y-2 border-l border-[var(--border-hairline)] py-1 pl-4 text-[14px] leading-relaxed whitespace-pre-wrap text-[var(--ink-muted)]">
               {thoughts.map((th, idx) => (
                 <div key={idx}>{th}</div>
               ))}
@@ -287,9 +304,9 @@ export function CoordinatorWorkBlock({
       )}
 
       {/* 2. Steps & Tools Accordion (port 5179 StepsAccordion) */}
-      {(isStreaming || normalizedSteps.length > 0 || toolCalls.length > 0) && (
-        <div className="overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
-          <div className="flex items-center justify-between gap-2 px-3 py-2 text-[14px]">
+      {(isStreaming || normalizedSteps.length > 0 || toolCallCount > 0) && (
+        <div>
+          <div className="flex items-center justify-between gap-2 py-2 text-[14px]">
             <button
               type="button"
               aria-expanded={stepsOpen}
@@ -312,9 +329,9 @@ export function CoordinatorWorkBlock({
                     ? `Completed ${doneSteps} step${doneSteps === 1 ? '' : 's'}`
                     : `Worked for ${elapsedLabel}`}
               </span>
-              {toolCalls.length > 0 && (
+              {toolCallCount > 0 && (
                 <span className="text-[12px] text-[var(--ink-muted)] tabular-nums">
-                  · {toolCalls.length} tool call{toolCalls.length === 1 ? '' : 's'}
+                  · {toolCallCount} tool call{toolCallCount === 1 ? '' : 's'}
                 </span>
               )}
             </button>
@@ -344,7 +361,7 @@ export function CoordinatorWorkBlock({
             </div>
           </div>
 
-          {stepsOpen && (normalizedSteps.length > 0 || toolCalls.length > 0) && (
+          {stepsOpen && (normalizedSteps.length > 0 || toolCallCount > 0) && (
             <div className="divide-y divide-[var(--border-hairline)] border-t border-[var(--border-hairline)]">
               {normalizedSteps.length > 0 && (
                 <div className="space-y-1.5 px-3 py-2">
@@ -378,10 +395,26 @@ export function CoordinatorWorkBlock({
                 </div>
               )}
 
-              {toolCalls.length > 0 && (
-                <div className="space-y-1.5 px-3 py-2">
-                  {toolCalls.map((tc) => (
-                    <ToolCallRow key={tc.call_id} tc={tc} />
+              {toolCallCount > 0 && (
+                <div className="ml-2 border-l border-[var(--border-hairline)] pl-4">
+                  {toolCallGroups.map((group) => (
+                    <details key={group.id} className="group/action">
+                        <summary className="flex cursor-pointer list-none items-center gap-2 py-2 text-[14px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] [&::-webkit-details-marker]:hidden">
+                          <ChevronRight className="h-3 w-3 shrink-0 transition-transform group-open/action:rotate-90" />
+                          <span className="min-w-0 flex-1 truncate font-medium text-[var(--ink-primary)]">
+                            {group.summary}
+                          </span>
+                          <span className="shrink-0 text-[12px] text-[var(--ink-muted)]">
+                          {group.calls.length} tool{group.calls.length === 1 ? '' : 's'}
+                        </span>
+                      </summary>
+                      <div className="ml-1 space-y-1 border-l border-[var(--border-hairline)] py-1 pl-3">
+                        {group.response && <MarkdownContent content={group.response} />}
+                        {group.calls.map((tc) => (
+                          <ToolCallRow key={tc.call_id} tc={tc} />
+                        ))}
+                      </div>
+                    </details>
                   ))}
                 </div>
               )}

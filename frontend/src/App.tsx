@@ -23,11 +23,48 @@ import type {
   TraceRecord,
 } from './types';
 
+function finishAgentTimeline(
+  entries: TimelineEntry[],
+  agentId: string,
+  timestamp: string,
+  toolStatus: 'error' | 'stopped',
+): TimelineEntry[] {
+  return entries.map((entry) => {
+    if (entry.agent_id !== agentId) return entry;
+    const hasRunningTools = entry.tool_calls?.some((call) => call.status === 'running') || false;
+    if (!entry.streaming && !hasRunningTools) return entry;
+    return {
+      ...entry,
+      streaming: false,
+      completedAt: entry.completedAt || timestamp,
+      tool_calls: entry.tool_calls?.map((call) =>
+        call.status === 'running' ? { ...call, status: toolStatus } : call,
+      ),
+    };
+  });
+}
+
 function applyEventsToTimeline(
   prev: TimelineEntry[],
   evt: SessionEvent,
 ): TimelineEntry[] {
   const { type, payload, agent_id, id, timestamp } = evt;
+
+  if (type === 'status_changed' && agent_id === 'coordinator' && payload.status !== 'working') {
+    return finishAgentTimeline(prev, agent_id, timestamp, 'stopped');
+  }
+
+  if (type === 'subagent_finished') {
+    return finishAgentTimeline(prev, agent_id, timestamp, payload.status === 'failed' ? 'error' : 'stopped');
+  }
+
+  if (type === 'subagents_killed') {
+    const killedIds = new Set((payload.ids as string[]) || []);
+    return [...killedIds].reduce<TimelineEntry[]>(
+      (entries, killedId) => finishAgentTimeline(entries, killedId, timestamp, 'stopped'),
+      prev,
+    );
+  }
 
   if (type === 'user_message') {
     return [
@@ -91,7 +128,7 @@ function applyEventsToTimeline(
 
   if (type === 'agent_error') {
     return [
-      ...prev,
+      ...finishAgentTimeline(prev, agent_id, timestamp, 'error'),
       {
         id,
         agent_id,
@@ -138,6 +175,21 @@ function applyEventsToTimeline(
 
   if (type === 'assistant_done') {
     const msgId = String(payload.message_id || id);
+    const toolCalls = Array.isArray(payload.tool_calls)
+      ? payload.tool_calls
+          .map((value) => {
+            const call = value as Record<string, unknown>;
+            const callId = String(call.id || '');
+            if (!callId) return null;
+            return {
+              call_id: callId,
+              name: String(call.name || ''),
+              arguments: (call.arguments as Record<string, unknown>) || {},
+              status: 'running' as const,
+            };
+          })
+          .filter((call): call is NonNullable<typeof call> => call !== null)
+      : [];
     const exists = prev.some((e) => e.id === msgId);
     if (!exists) {
       return [
@@ -149,7 +201,7 @@ function applyEventsToTimeline(
           content: String(payload.content ?? ''),
           thinking: String(payload.thinking ?? ''),
           streaming: false,
-          tool_calls: [],
+          tool_calls: toolCalls,
           timestamp,
           completedAt: timestamp,
         },
@@ -163,6 +215,7 @@ function applyEventsToTimeline(
             thinking: String(payload.thinking ?? (e.thinking || '')),
             streaming: false,
             completedAt: timestamp,
+            tool_calls: toolCalls.length > 0 ? toolCalls : e.tool_calls,
           }
         : e,
     );
@@ -838,6 +891,14 @@ export default function App() {
     }
   };
 
+  const handleStopSession = async (sessionId: string) => {
+    await api.stopSession(sessionId);
+    const updated = await api.getSession(sessionId);
+    sessionStatusRef.current = updated.status;
+    setActiveSession((prev) => (prev?.id === sessionId ? updated : prev));
+    setSessions((prev) => prev.map((session) => (session.id === sessionId ? updated : session)));
+  };
+
   const handleCompact = async () => {
     if (!activeSession) return;
     await api.compactSession(activeSession.id);
@@ -1000,6 +1061,7 @@ export default function App() {
             }}
             onOpenSidebar={() => setSidebarOpen(true)}
             onSendMessage={handleSendMessage}
+            onStopSession={handleStopSession}
             onResolveApproval={async (id, approved) => {
               if (activeSession) await api.resolveApproval(activeSession.id, id, approved);
             }}

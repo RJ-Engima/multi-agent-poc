@@ -13,7 +13,7 @@ from backend.context.compaction import Compactor, TranscriptStore
 from backend.context.runtime_ctx import RunContext
 from backend.llm.base import LLMProvider
 from backend.models import ContextSnapshot, LLMMessage, ToolCall, TraceRecord, new_id, utc_now
-from backend.tools.registry import ToolRegistry
+from backend.tools.registry import ToolExecutionResult, ToolRegistry
 
 
 @dataclass
@@ -52,6 +52,10 @@ class AgentActor:
         self.last_snapshot: ContextSnapshot | None = None
         self.stopped = False
         self._task: asyncio.Task[None] | None = None
+        self._active_turn: asyncio.Task[None] | None = None
+        self._turn_finished = asyncio.Event()
+        self._turn_finished.set()
+        self._discard_queued_messages = False
         self.completion_future: asyncio.Future[str] | None = None
         self.is_processing = False
 
@@ -78,11 +82,26 @@ class AgentActor:
             except asyncio.CancelledError:
                 pass
 
+    async def cancel_turn(self) -> None:
+        self._discard_queued_messages = True
+        turn = self._active_turn
+        if turn and not turn.done():
+            turn.cancel()
+            await asyncio.gather(turn, return_exceptions=True)
+            await self._turn_finished.wait()
+
     async def enqueue(self, msg: InboxMessage) -> None:
         await self.inbox.put(msg)
 
     async def _run_loop(self) -> None:
         while not self.stopped:
+            if self._discard_queued_messages:
+                while not self.inbox.empty():
+                    try:
+                        self.inbox.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                self._discard_queued_messages = False
             try:
                 msg = await self.inbox.get()
             except asyncio.CancelledError:
@@ -90,10 +109,13 @@ class AgentActor:
 
             self.is_processing = True
             turn_failed = False
+            self._turn_finished.clear()
+            self._active_turn = asyncio.create_task(self._handle_inbox_message(msg))
             try:
-                await self._handle_inbox_message(msg)
+                await self._active_turn
             except asyncio.CancelledError:
-                break
+                if self.stopped:
+                    break
             except Exception as exc:
                 turn_failed = True
                 await self.run_ctx.event_bus.emit(
@@ -113,11 +135,13 @@ class AgentActor:
                     if self.completion_future and not self.completion_future.done():
                         self.completion_future.set_result(f"Subagent failed: {type(exc).__name__}: {exc}")
             finally:
+                self._active_turn = None
                 self.is_processing = False
                 await self.run_ctx.orchestrator.refresh_coordinator_status(
                     self.run_ctx.session_id,
                     failed=turn_failed and self.parent_id is None,
                 )
+                self._turn_finished.set()
 
     async def _handle_inbox_message(self, msg: InboxMessage) -> None:
         session = self.run_ctx.orchestrator.get_session(self.run_ctx.session_id)
@@ -178,6 +202,7 @@ class AgentActor:
 
     async def _execute_turns(self) -> str:
         final_output = ""
+        repeated_tool_errors: dict[str, int] = {}
         sub_types = self.run_ctx.orchestrator.get_subagent_types(self.run_ctx.session_id)
 
         for turn in range(1, settings.max_agent_turns + 1):
@@ -309,6 +334,7 @@ class AgentActor:
             cached_tokens = 0
             llm_metrics: dict[str, Any] = {}
             retried_without_thinking = False
+            continuation_count = 0
             llm_started = utc_now()
             llm_t0 = time.perf_counter()
 
@@ -365,6 +391,65 @@ class AgentActor:
                             cached_tokens += ev.cached_tokens
                             if ev.metrics:
                                 llm_metrics = dict(ev.metrics)
+
+                while (
+                    llm_metrics.get("done_reason") == "length"
+                    and not tool_calls
+                    and continuation_count < 4
+                ):
+                    continuation_count += 1
+                    continuation_messages = [
+                        *llm_messages,
+                        LLMMessage(role="assistant", content="".join(text_parts)),
+                        LLMMessage(
+                            role="user",
+                            content=(
+                                "Return the concise final answer to the user's original request now, using "
+                                "the verified information already in context. Do not narrate your plan, describe "
+                                "writing code, or repeat prior content. Give the result first and keep it brief. "
+                                "If you cannot finish the full result, provide the verified partial result and "
+                                "state the limitation in one sentence."
+                            ),
+                        ),
+                    ]
+                    async for ev in self.llm.stream_chat(
+                        messages=continuation_messages,
+                        tools=ollama_tools,
+                        model=self.run_ctx.model,
+                        think=session.deep_thinking,
+                    ):
+                        if ev.kind == "thinking":
+                            thinking_parts.append(ev.text)
+                            await self.run_ctx.event_bus.emit(
+                                "thinking_delta",
+                                {"message_id": turn_msg_id, "delta": ev.text},
+                                agent_id=self.run_ctx.agent_id,
+                            )
+                        elif ev.kind == "text":
+                            text_parts.append(ev.text)
+                            await self.run_ctx.event_bus.emit(
+                                "text_delta",
+                                {"message_id": turn_msg_id, "delta": ev.text},
+                                agent_id=self.run_ctx.agent_id,
+                            )
+                        elif ev.kind == "tool_call" and ev.tool_call is not None:
+                            tool_calls.append(ev.tool_call)
+                        elif ev.kind == "done":
+                            prompt_tokens += ev.prompt_tokens
+                            completion_tokens += ev.completion_tokens
+                            cached_tokens += ev.cached_tokens
+                            llm_metrics = dict(ev.metrics or {})
+
+                if llm_metrics.get("done_reason") == "length" and not tool_calls:
+                    limit_notice = (
+                        "\n\n[The response may be incomplete because the model reached its output limit.]"
+                    )
+                    text_parts.append(limit_notice)
+                    await self.run_ctx.event_bus.emit(
+                        "text_delta",
+                        {"message_id": turn_msg_id, "delta": limit_notice},
+                        agent_id=self.run_ctx.agent_id,
+                    )
             except Exception as exc:
                 err_duration_ms = round((time.perf_counter() - llm_t0) * 1000.0, 2)
                 await self.run_ctx.orchestrator.record_trace(
@@ -464,6 +549,7 @@ class AgentActor:
                         "tool_calls": [tc.model_dump() for tc in tool_calls],
                         "done_reason": llm_metrics.get("done_reason"),
                         "retried_without_thinking": retried_without_thinking,
+                        "continuation_count": continuation_count,
                     },
                 )
             )
@@ -472,6 +558,8 @@ class AgentActor:
                 break
 
             # Execute tool calls sequentially (preserving order & approval flow)
+            approval_denied = False
+            repeated_tool_error = False
             for tc in tool_calls:
                 await self.run_ctx.event_bus.emit(
                     "tool_started",
@@ -480,7 +568,20 @@ class AgentActor:
                 )
                 tool_started = utc_now()
                 tool_t0 = time.perf_counter()
-                result_text, is_error = await self.tools.execute(self.run_ctx, tc)
+                if approval_denied:
+                    result = ToolExecutionResult(
+                        "Skipped because the previous tool call was denied; this call was not executed.",
+                        True,
+                    )
+                elif repeated_tool_error:
+                    result = ToolExecutionResult(
+                        "Skipped because the same tool call already failed twice.",
+                        True,
+                    )
+                else:
+                    result = await self.tools.execute(self.run_ctx, tc)
+                result_text = result.output
+                is_error = result.is_error
                 tool_duration_ms = round((time.perf_counter() - tool_t0) * 1000.0, 2)
                 tool_msg = LLMMessage(
                     role="tool",
@@ -526,5 +627,51 @@ class AgentActor:
                         },
                     )
                 )
+
+                approval_denied = approval_denied or result.approval_denied
+                if approval_denied or repeated_tool_error:
+                    continue
+
+                if is_error:
+                    repeated_tool_errors[tc.name] = repeated_tool_errors.get(tc.name, 0) + 1
+                    repeated_tool_error = repeated_tool_errors[tc.name] >= 2
+                else:
+                    repeated_tool_errors.pop(tc.name, None)
+
+            if approval_denied or repeated_tool_error:
+                if approval_denied:
+                    final_output = "I stopped this action because the tool call was denied. No further tool calls were run."
+                else:
+                    final_output = (
+                        "I stopped retrying because the same tool failed more than once. "
+                        "Please check the tool arguments or MCP server, then try again."
+                    )
+                message_id = new_id("msg")
+                assistant_msg = LLMMessage(role="assistant", content=final_output)
+                self.messages.append(assistant_msg)
+                self.transcript.append(assistant_msg)
+                await self.run_ctx.event_bus.emit(
+                    "assistant_start",
+                    {"message_id": message_id, "turn": turn, "model": self.run_ctx.model},
+                    agent_id=self.run_ctx.agent_id,
+                )
+                await self.run_ctx.event_bus.emit(
+                    "text_delta",
+                    {"message_id": message_id, "delta": final_output},
+                    agent_id=self.run_ctx.agent_id,
+                )
+                await self.run_ctx.event_bus.emit(
+                    "assistant_done",
+                    {
+                        "message_id": message_id,
+                        "content": final_output,
+                        "thinking": "",
+                        "tool_calls": [],
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                    },
+                    agent_id=self.run_ctx.agent_id,
+                )
+                break
 
         return final_output

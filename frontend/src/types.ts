@@ -166,7 +166,7 @@ export interface TimelineToolCall {
   call_id: string;
   name: string;
   arguments: Record<string, unknown>;
-  status: 'running' | 'done' | 'error';
+  status: 'running' | 'done' | 'error' | 'stopped';
   output?: string;
 }
 

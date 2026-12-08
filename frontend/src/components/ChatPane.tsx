@@ -37,7 +37,7 @@ import type {
   SubagentRecord,
   TimelineEntry,
 } from '../types';
-import { CoordinatorWorkBlock, SubagentGroupCard } from './AgentActivity';
+import { CoordinatorWorkBlock, SubagentGroupCard, type ToolCallGroup } from './AgentActivity';
 import { ClaudeMark } from './ClaudeMark';
 import { MarkdownContent } from './MarkdownContent';
 
@@ -57,6 +57,7 @@ interface ChatPaneProps {
   onRequestDeleteChat: () => void;
   onOpenSidebar: () => void;
   onSendMessage: (content: string) => Promise<void>;
+  onStopSession: (sessionId: string) => Promise<void>;
   onResolveApproval: (id: string, approved: boolean) => Promise<void>;
   onResolveQuestion: (id: string, answers: Record<string, string>) => Promise<void>;
   onChangeApprovalMode: (mode: ApprovalMode) => Promise<void>;
@@ -173,13 +174,41 @@ function AssistantRunBlock({
 }) {
   const [copiedTurn, setCopiedTurn] = useState(false);
 
-  const mergedToolCalls = useMemo(() => items.flatMap((i) => i.tool_calls || []), [items]);
+  const toolCallGroups = useMemo<ToolCallGroup[]>(
+    () => {
+      let batchNumber = 0;
+      return items.flatMap((item) => {
+        const calls = item.tool_calls || [];
+        if (calls.length === 0) return [];
+        batchNumber += 1;
+        const response = item.content.trim();
+        const summary = response.replace(/\s+/g, ' ');
+        return [
+          {
+            id: item.id,
+            summary: summary ? summary.slice(0, 120) : `Tool batch ${batchNumber}`,
+            response,
+            calls,
+          },
+        ];
+      });
+    },
+    [items],
+  );
+  const mergedToolCalls = useMemo(
+    () => toolCallGroups.flatMap((group) => group.calls),
+    [toolCallGroups],
+  );
   const mergedThoughts = useMemo(
     () => items.map((i) => (i.thinking || '').trim()).filter(Boolean),
     [items],
   );
   const contentParts = useMemo(
-    () => items.map((i) => i.content.trim()).filter(Boolean),
+    () =>
+      items
+        .filter((item) => !item.tool_calls?.length)
+        .map((item) => item.content.trim())
+        .filter(Boolean),
     [items],
   );
   const combinedContent = contentParts.join('\n\n');
@@ -222,7 +251,7 @@ function AssistantRunBlock({
               sessionFocus={session.focus}
               steps={session.steps}
               thoughts={mergedThoughts}
-              toolCalls={mergedToolCalls}
+              toolCallGroups={toolCallGroups}
               onInspectTraces={onInspectTraces}
             />
           )}
@@ -314,6 +343,12 @@ function ApprovalCard({
         </div>
         <div className="space-y-2.5 p-3.5">
           <p className="m-0 text-[14px] text-[var(--ink-secondary)]">{approval.reason}</p>
+          {approval.tool_name === 'call_mcp_tool' && (
+            <p className="m-0 text-[13px] leading-[1.5] text-[var(--ink-muted)]">
+              Allowing this grants the named MCP server/tool access for the rest of this session,
+              including calls with different arguments.
+            </p>
+          )}
           <pre className="font-mono-code max-h-36 overflow-auto rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-2.5 text-[14px] text-[var(--ink-primary)]">
             {JSON.stringify(approval.arguments, null, 2)}
           </pre>
@@ -340,7 +375,7 @@ function ApprovalCard({
               className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[14px] leading-[1.6] font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-40"
             >
               <Check className="h-3.5 w-3.5" />
-              Allow once
+              {approval.tool_name === 'call_mcp_tool' ? 'Allow for session' : 'Allow once'}
             </button>
           </div>
         </div>
@@ -451,6 +486,7 @@ export function ChatPane({
   onRequestDeleteChat,
   onOpenSidebar,
   onSendMessage,
+  onStopSession,
   onResolveApproval,
   onResolveQuestion,
   onChangeApprovalMode,
@@ -459,6 +495,8 @@ export function ChatPane({
 }: ChatPaneProps) {
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [stopError, setStopError] = useState<string | null>(null);
   const [openMenu, setOpenMenu] = useState<'model' | 'mcp' | 'policy' | null>(null);
   const [slashIndex, setSlashIndex] = useState(0);
   const [mentionIndex, setMentionIndex] = useState(0);
@@ -589,6 +627,19 @@ export function ChatPane({
     } finally {
       setSending(false);
       window.requestAnimationFrame(() => scrollToBottom(true));
+    }
+  };
+
+  const handleStop = async () => {
+    if (!session || stopping) return;
+    setStopping(true);
+    setStopError(null);
+    try {
+      await onStopSession(session.id);
+    } catch (error) {
+      setStopError(error instanceof Error ? error.message : 'Failed to stop the session.');
+    } finally {
+      setStopping(false);
     }
   };
 
@@ -1260,51 +1311,32 @@ export function ChatPane({
                 )}
               </div>
 
-              {/* Morphing Send / Busy indicator */}
-              {session.status === 'working' && !input.trim() ? (
-                <div
-                  title="Agent running…"
-                  className="relative flex h-8 w-8 items-center justify-center rounded-full bg-[var(--bg-surface-muted)] text-[var(--ink-primary)]"
-                >
-                  <svg className="absolute inset-0 h-8 w-8 -rotate-90 animate-spin" viewBox="0 0 32 32">
-                    <circle
-                      cx="16"
-                      cy="16"
-                      r="14"
-                      fill="none"
-                      stroke="var(--border-strong)"
-                      strokeWidth="2"
-                    />
-                    <circle
-                      cx="16"
-                      cy="16"
-                      r="14"
-                      fill="none"
-                      stroke="var(--accent)"
-                      strokeWidth="2"
-                      strokeDasharray={88}
-                      strokeDashoffset={52}
-                      strokeLinecap="round"
-                    />
-                  </svg>
-                  <Square className="h-3 w-3 fill-current" />
-                </div>
-              ) : (
+              {(session.status === 'working' || session.status === 'waiting') && (
                 <button
                   type="button"
-                  disabled={!input.trim() || overLimit || sending}
-                  onClick={() => void handleSubmit()}
-                  aria-label="Send message"
-                  title="Send message"
-                  className={`flex h-8 w-8 items-center justify-center rounded-full transition-colors ${
-                    input.trim() && !overLimit && !sending
-                      ? 'cursor-pointer bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)]'
-                      : 'cursor-not-allowed bg-[var(--bg-hover)] text-[var(--ink-muted)]'
-                  }`}
+                  disabled={stopping}
+                  onClick={() => void handleStop()}
+                  aria-label="Stop agent"
+                  title={stopping ? 'Stopping agent…' : 'Stop agent'}
+                  className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-[var(--status-err-soft)] text-[var(--status-err)] transition-colors hover:bg-[var(--status-err)] hover:text-white disabled:cursor-wait disabled:opacity-60"
                 >
-                  <ArrowUp className="h-4 w-4" />
+                  <Square className="h-3.5 w-3.5 fill-current" />
                 </button>
               )}
+              <button
+                type="button"
+                disabled={!input.trim() || overLimit || sending}
+                onClick={() => void handleSubmit()}
+                aria-label="Send message"
+                title="Send message"
+                className={`flex h-8 w-8 items-center justify-center rounded-full transition-colors ${
+                  input.trim() && !overLimit && !sending
+                    ? 'cursor-pointer bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)]'
+                    : 'cursor-not-allowed bg-[var(--bg-hover)] text-[var(--ink-muted)]'
+                }`}
+              >
+                <ArrowUp className="h-4 w-4" />
+              </button>
             </div>
           </div>
         </div>
@@ -1315,6 +1347,11 @@ export function ChatPane({
             {contextUsed.toLocaleString()} / {contextBudget.toLocaleString()} tok
           </span>
         </div>
+        {stopError && (
+          <div role="alert" className="px-1 pt-1 text-[12px] text-[var(--status-err)]">
+            Could not stop agent: {stopError}
+          </div>
+        )}
       </div>
     </div>
   );

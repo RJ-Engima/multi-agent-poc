@@ -10,6 +10,7 @@ from backend.config import settings
 from backend.context.compaction import estimate_messages_tokens
 from backend.context.runtime_ctx import RunContext
 from backend.context.skills import discover_rules, discover_skills
+from backend.mcp.manager import mcp_tool_call_name
 from backend.models import ContextSnapshot, LLMMessage, SessionState
 
 
@@ -106,13 +107,18 @@ class ContextBuilder:
                 for s in mcp_servers
             ]
             tool_lines = [
-                f"- `{t.server}.{t.name}`: {t.description[:120]}"
+                f"- `{t.server}.{t.name}` (schema_loaded={t.eager}"
+                + (f", model function=`{mcp_tool_call_name(t.server, t.name)}`" if t.eager else "")
+                + f"): {t.description[:120]}"
                 for t in mcp_tools[:40]
             ]
             layers["mcp"] = (
                 "## MCP Servers & Lazy Tool Catalog\n"
                 "Full MCP parameter schemas are lazy-loaded to save context. "
-                "Call `inspect_mcp_tool(server, tool_name)` to read a tool's schema before calling `call_mcp_tool`.\n"
+                "Call `inspect_mcp_tool(server, tool_name)` to load a tool's actual input schema. "
+                "Loaded tools appear as native model functions with their exact MCP input schema; "
+                "call that function directly with the schema's top-level arguments. "
+                "Do not wrap arguments in `call_mcp_tool` or invent parameter wrappers.\n"
                 "Servers:\n" + ("\n".join(srv_lines) or "- (none)") + "\n"
                 "Discovered Tools:\n" + ("\n".join(tool_lines) or "- (none connected yet)")
             )

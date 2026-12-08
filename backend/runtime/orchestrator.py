@@ -370,6 +370,62 @@ class AgentOrchestrator:
         await self.get_event_bus(session_id).emit("user_message", {"content": text}, agent_id="user")
         await coordinator.enqueue(InboxMessage(source="user", kind="user", content=text))
 
+    async def stop_session(self, session_id: str) -> None:
+        state = self.get_session(session_id)
+        approvals = self.get_approvals(session_id)
+        approvals.cancel_all()
+
+        coordinator = self._actors.get(session_id, {}).get("coordinator")
+        if coordinator:
+            await coordinator.cancel_turn()
+
+        await self.manage_subagents(session_id, "kill_all", [])
+
+        for task in list(state.background_tasks):
+            if task.status == "running":
+                await self.manage_background_task(session_id, "kill", task.id)
+
+        for schedule in list(state.schedules):
+            if schedule.status == "active":
+                await self.cancel_schedule(session_id, schedule.id)
+
+        event_bus = self.get_event_bus(session_id)
+        for approval in state.pending_approvals:
+            if approval.status == "pending":
+                approval.status = "denied"
+                await event_bus.emit(
+                    "approval_resolved",
+                    {"id": approval.id, "approved": False},
+                    agent_id=approval.agent_id,
+                )
+        for question in state.pending_questions:
+            if question.status == "pending":
+                question.status = "answered"
+                question.answers = {"cancelled": True}
+                await event_bus.emit(
+                    "question_answered",
+                    {"id": question.id, "answers": question.answers},
+                    agent_id=question.agent_id,
+                )
+
+        state.status = "idle"
+        state.focus = "Ready"
+        steps_changed = False
+        for step in state.steps:
+            if step.status == "in_progress":
+                step.status = "skipped"
+                steps_changed = True
+        state.updated_at = utc_now()
+        self.save_session(state)
+        await event_bus.emit("status_changed", {"status": "idle"}, agent_id="coordinator")
+        await event_bus.emit("focus_updated", {"focus": state.focus}, agent_id="coordinator")
+        if steps_changed:
+            await event_bus.emit(
+                "steps_updated",
+                {"steps": [step.model_dump() for step in state.steps]},
+                agent_id="coordinator",
+            )
+
     async def compact_session_now(self, session_id: str) -> dict[str, Any]:
         state = self.get_session(session_id)
         coordinator = self._ensure_coordinator(session_id)

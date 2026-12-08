@@ -354,9 +354,17 @@ export function SettingsPage({
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                   {(
                     [
-                      { id: 'balanced', label: 'Balanced', hint: 'Ask on writes & shell' },
+                      {
+                        id: 'balanced',
+                        label: 'Balanced',
+                        hint: 'Ask on writes & shell; approve each MCP tool once per session',
+                      },
                       { id: 'auto', label: 'Auto', hint: 'Run tools without prompt' },
-                      { id: 'strict', label: 'Strict', hint: 'Confirm every tool' },
+                      {
+                        id: 'strict',
+                        label: 'Strict',
+                        hint: 'Confirm tools; MCP approval is remembered per session',
+                      },
                     ] as const
                   ).map((opt) => (
                     <button
@@ -491,7 +499,7 @@ export function SettingsPage({
                         Approval mode
                       </div>
                       <div className="text-[14px] text-[var(--ink-muted)]">
-                        Controls whether this chat asks before tool execution
+                        MCP approval is remembered per server/tool for this session
                       </div>
                     </div>
                     <select

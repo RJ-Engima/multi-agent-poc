@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-import json
 from typing import Any
 
 from backend.config import settings
@@ -13,6 +12,13 @@ from backend.models import ToolCall
 
 
 ToolHandler = Callable[[RunContext, dict[str, Any]], Awaitable[str]]
+
+
+@dataclass
+class ToolExecutionResult:
+    output: str
+    is_error: bool
+    approval_denied: bool = False
 
 
 @dataclass
@@ -58,28 +64,85 @@ class ToolRegistry:
                 continue
             if t.coordinator_only and run_ctx.agent_id != "coordinator":
                 continue
+            if t.name == "call_mcp_tool":
+                continue
             schemas.append(t.to_ollama_schema())
+        if run_ctx.enable_mcp_tools:
+            for definition in run_ctx.mcp_manager.loaded_tool_definitions():
+                schemas.append(
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": definition["call_name"],
+                            "description": (
+                                f"MCP tool {definition['server']}.{definition['tool_name']}. "
+                                f"{definition['description']}"
+                            ),
+                            "parameters": definition["parameters"],
+                        },
+                    }
+                )
         return schemas
 
-    async def execute(self, run_ctx: RunContext, tool_call: ToolCall) -> tuple[str, bool]:
+    async def execute(self, run_ctx: RunContext, tool_call: ToolCall) -> ToolExecutionResult:
         """Execute a tool call, enforcing permissions, approvals, and output limits."""
         tool = self._tools.get(tool_call.name)
+        mcp_target = None
         if not tool:
-            return f"Error: Unknown tool '{tool_call.name}'.", True
+            mcp_target = run_ctx.mcp_manager.resolve_ollama_tool_name(tool_call.name)
+            if mcp_target is None:
+                return ToolExecutionResult(f"Error: Unknown tool '{tool_call.name}'.", True)
+            server = str(mcp_target["server"])
+            mcp_tool_name = str(mcp_target["tool_name"])
+
+            async def call_loaded_mcp_tool(ctx: RunContext, arguments: dict[str, Any]) -> str:
+                return await ctx.mcp_manager.call_tool(
+                    server,
+                    mcp_tool_name,
+                    arguments,
+                )
+
+            tool = ToolDef(
+                name=tool_call.name,
+                description=str(mcp_target["description"]),
+                parameters=mcp_target["parameters"],
+                handler=call_loaded_mcp_tool,
+                is_mcp=True,
+            )
 
         if tool.is_write and not run_ctx.enable_write_tools:
-            return f"Error: Tool '{tool_call.name}' is disabled for this read-only agent.", True
+            return ToolExecutionResult(f"Error: Tool '{tool_call.name}' is disabled for this read-only agent.", True)
         if tool.is_mcp and not run_ctx.enable_mcp_tools:
-            return f"Error: MCP tools are disabled for this agent.", True
+            return ToolExecutionResult("Error: MCP tools are disabled for this agent.", True)
         if tool.is_subagent and not run_ctx.enable_subagent_tools:
-            return f"Error: Subagent orchestration tools are disabled for this agent.", True
+            return ToolExecutionResult("Error: Subagent orchestration tools are disabled for this agent.", True)
         if tool.coordinator_only and run_ctx.agent_id != "coordinator":
-            return f"Error: '{tool_call.name}' is reserved for the coordinator; use update_focus instead.", True
+            return ToolExecutionResult(
+                f"Error: '{tool_call.name}' is reserved for the coordinator; use update_focus instead.",
+                True,
+            )
+        if tool_call.name == "call_mcp_tool":
+            server = str(tool_call.arguments.get("server") or "").strip()
+            mcp_tool_name = str(tool_call.arguments.get("tool_name") or "").strip()
+            if not server or not mcp_tool_name or not run_ctx.mcp_manager.has_tool(server, mcp_tool_name):
+                return ToolExecutionResult(
+                    f"Error: MCP tool '{server}.{mcp_tool_name}' is not available. "
+                    "List and inspect the connected server's tools before calling it.",
+                    True,
+                )
 
-        session = run_ctx.orchestrator.get_session(run_ctx.session_id)
+        approval_tool_name = tool_call.name
+        approval_arguments = tool_call.arguments
+        if mcp_target is not None:
+            approval_tool_name = "call_mcp_tool"
+            approval_arguments = {
+                "server": mcp_target["server"],
+                "tool_name": mcp_target["tool_name"],
+                "arguments": tool_call.arguments,
+            }
         needs_approval, reason = run_ctx.approvals.requires_approval(
-            tool_call.name,
-            tool_call.arguments,
+            approval_tool_name,
+            approval_arguments,
             run_ctx.workspace_path,
             run_ctx.artifacts_dir,
             run_ctx.scratch_dir,
@@ -87,17 +150,24 @@ class ToolRegistry:
         if needs_approval:
             approved = await run_ctx.approvals.request_approval(
                 agent_id=run_ctx.agent_id,
-                tool_name=tool_call.name,
-                arguments=tool_call.arguments,
+                tool_name=approval_tool_name,
+                arguments=approval_arguments,
                 reason=reason,
             )
             if not approved:
-                return f"Tool call '{tool_call.name}' was denied by the user.", True
+                return ToolExecutionResult(
+                    f"Tool call '{tool_call.name}' was denied by the user.",
+                    True,
+                    approval_denied=True,
+                )
 
         try:
             output = await tool.handler(run_ctx, tool_call.arguments)
         except Exception as exc:
-            return f"Error executing '{tool_call.name}': {type(exc).__name__}: {exc}", True
+            return ToolExecutionResult(
+                f"Error executing '{tool_call.name}': {type(exc).__name__}: {exc}",
+                True,
+            )
 
         if len(output) > settings.max_tool_output_chars:
             spill_path = run_ctx.scratch_dir / f"{tool_call.id}.txt"
@@ -108,7 +178,7 @@ class ToolRegistry:
                 f"{preview}\n\n... [Output truncated from {len(output)} chars. "
                 f"Full output saved to {spill_path}; inspect with read_file.]"
             )
-        return output, False
+        return ToolExecutionResult(output, False)
 
 
 def build_default_registry() -> ToolRegistry:

@@ -27,6 +27,7 @@ class ApprovalManager:
         self.event_bus = event_bus
         self._approval_futures: dict[str, asyncio.Future[bool]] = {}
         self._question_futures: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._approved_mcp_tools: set[tuple[str, str]] = set()
 
     def requires_approval(
         self,
@@ -36,6 +37,14 @@ class ApprovalManager:
         artifacts_dir: Path,
         scratch_dir: Path,
     ) -> tuple[bool, str]:
+        if tool_name == "call_mcp_tool":
+            key = (
+                str(arguments.get("server") or "").strip(),
+                str(arguments.get("tool_name") or "").strip(),
+            )
+            if key in self._approved_mcp_tools:
+                return False, ""
+
         mode = self.session.approval_mode
         if mode == "auto":
             return False, ""
@@ -130,6 +139,11 @@ class ApprovalManager:
         finally:
             self._approval_futures.pop(req.id, None)
         req.status = "approved" if approved else "denied"
+        if approved and tool_name == "call_mcp_tool":
+            server = str(arguments.get("server") or "").strip()
+            mcp_tool_name = str(arguments.get("tool_name") or "").strip()
+            if server and mcp_tool_name:
+                self._approved_mcp_tools.add((server, mcp_tool_name))
         await self.event_bus.emit(
             "approval_resolved",
             {"id": req.id, "approved": approved},

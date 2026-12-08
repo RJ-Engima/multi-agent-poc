@@ -6,6 +6,7 @@ import json
 from typing import Any
 
 from backend.context.runtime_ctx import RunContext
+from backend.mcp.manager import mcp_tool_call_name
 from backend.tools.registry import ToolDef, ToolRegistry
 
 
@@ -31,10 +32,11 @@ async def _inspect_mcp_tool(ctx: RunContext, args: dict[str, Any]) -> str:
         for s in ctx.mcp_manager.list_tool_summaries(server)
     )
     if already_loaded:
+        call_name = mcp_tool_call_name(server, tool_name)
         return (
             f"Schema for '{server}.{tool_name}' is ALREADY loaded. "
             f"Do NOT call inspect_mcp_tool again for '{tool_name}'. "
-            f"Execute it directly using call_mcp_tool(server='{server}', tool_name='{tool_name}', arguments={{...}})."
+            f"Call the exposed native MCP function `{call_name}` using the MCP schema arguments directly."
         )
     schema = ctx.mcp_manager.inspect_tool_schema(server, tool_name)
     await ctx.event_bus.emit(
@@ -42,9 +44,11 @@ async def _inspect_mcp_tool(ctx: RunContext, args: dict[str, Any]) -> str:
         {"server": server, "tool_name": tool_name},
         agent_id=ctx.agent_id,
     )
+    call_name = mcp_tool_call_name(server, tool_name)
     return (
         json.dumps(schema, indent=2)
-        + f"\n\n[Next step: invoke this tool using call_mcp_tool(server='{server}', tool_name='{tool_name}', arguments={{...}}).]"
+        + f"\n\n[Next step: call the exposed native MCP function `{call_name}`. "
+        "Pass its input arguments directly according to the schema above.]"
     )
 
 

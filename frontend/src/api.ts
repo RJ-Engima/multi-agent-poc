@@ -52,6 +52,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ content }),
     }),
+  stopSession: (sid: string) =>
+    jsonFetch<{ ok: boolean }>(`/api/sessions/${sid}/stop`, { method: 'POST' }),
   compactSession: (sid: string) =>
     jsonFetch<{ compaction_count: number; summary: string }>(`/api/sessions/${sid}/compact`, { method: 'POST' }),
   resolveApproval: (sid: string, approvalId: string, approved: boolean) =>

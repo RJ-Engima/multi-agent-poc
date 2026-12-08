@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from contextlib import AsyncExitStack
+import hashlib
 import json
 from pathlib import Path
+import re
 from typing import Any
 
 import mcp
@@ -12,6 +14,18 @@ from mcp.client.streamable_http import streamable_http_client
 
 from backend.config import settings
 from backend.models import MCPServerConfig, MCPToolSummary
+
+
+class MCPToolError(RuntimeError):
+    """Raised when an MCP server reports a tool execution error."""
+
+
+def mcp_tool_call_name(server: str, tool_name: str) -> str:
+    """Create a stable, Ollama-safe function name for a server-qualified MCP tool."""
+    server_part = re.sub(r"[^a-zA-Z0-9_]", "_", server).strip("_")[:24] or "server"
+    tool_part = re.sub(r"[^a-zA-Z0-9_]", "_", tool_name).strip("_")[:24] or "tool"
+    digest = hashlib.sha256(f"{server}\0{tool_name}".encode("utf-8")).hexdigest()[:10]
+    return f"mcp_{server_part}_{tool_part}_{digest}"
 
 
 class _ConnectedServer:
@@ -189,6 +203,37 @@ class MCPManager:
     def loaded_schema_count(self) -> int:
         return sum(len(s.loaded_schemas) for s in self._servers.values())
 
+    def has_tool(self, server: str, tool_name: str) -> bool:
+        srv = self._servers.get(server)
+        return srv is not None and tool_name in srv.tools
+
+    def loaded_tool_definitions(self) -> list[dict[str, Any]]:
+        definitions: list[dict[str, Any]] = []
+        for server, srv in self._servers.items():
+            for tool_name in sorted(srv.loaded_schemas):
+                tool = srv.tools.get(tool_name)
+                if tool is None:
+                    continue
+                input_schema = tool.get("inputSchema")
+                if not isinstance(input_schema, dict):
+                    raise ValueError(f"Invalid input schema for MCP tool '{server}.{tool_name}'.")
+                definitions.append(
+                    {
+                        "server": server,
+                        "tool_name": tool_name,
+                        "call_name": mcp_tool_call_name(server, tool_name),
+                        "description": tool.get("description", ""),
+                        "parameters": input_schema,
+                    }
+                )
+        return definitions
+
+    def resolve_ollama_tool_name(self, call_name: str) -> dict[str, Any] | None:
+        return next(
+            (tool for tool in self.loaded_tool_definitions() if tool["call_name"] == call_name),
+            None,
+        )
+
     def inspect_tool_schema(self, server: str, tool_name: str) -> dict[str, Any]:
         srv = self._servers.get(server)
         if not srv:
@@ -207,6 +252,11 @@ class MCPManager:
             await self.connect_server(server)
         if srv.session is None:
             raise RuntimeError(f"MCP server '{server}' is not connected: {srv.error}")
+        if tool_name not in srv.tools:
+            available = ", ".join(sorted(srv.tools)) or "(none)"
+            raise KeyError(
+                f"Unknown MCP tool '{tool_name}' on server '{server}'. Available tools: {available}"
+            )
 
         result = await srv.session.call_tool(tool_name, arguments=arguments)
         parts: list[str] = []
@@ -217,5 +267,5 @@ class MCPManager:
             else:
                 parts.append(json.dumps(item.model_dump() if hasattr(item, "model_dump") else str(item)))
         if getattr(result, "is_error", False) or getattr(result, "isError", False):
-            return "MCP_ERROR: " + ("\n".join(parts) or "Unknown error")
+            raise MCPToolError("\n".join(parts) or "Unknown error")
         return "\n".join(parts) or json.dumps({"ok": True})

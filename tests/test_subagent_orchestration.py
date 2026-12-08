@@ -59,6 +59,91 @@ class ScriptedOrchLLM(LLMProvider):
         return []
 
 
+class LengthLimitedLLM(LLMProvider):
+    def __init__(self) -> None:
+        self.calls = 0
+        self.continuation_messages = []
+
+    async def stream_chat(self, messages, tools=None, model=None, think=True, temperature=None):
+        self.calls += 1
+        if self.calls == 1:
+            yield LLMStreamEvent(kind="text", text="Partial answer.")
+            yield LLMStreamEvent(
+                kind="done",
+                completion_tokens=2048,
+                metrics={"done_reason": "length"},
+            )
+            return
+
+        self.continuation_messages = messages
+        yield LLMStreamEvent(kind="text", text=" Complete answer.")
+        yield LLMStreamEvent(
+            kind="done",
+            completion_tokens=12,
+            metrics={"done_reason": "stop"},
+        )
+
+    async def complete_text(self, messages, model=None, think=False) -> str:
+        return ""
+
+    async def list_models(self):
+        return []
+
+
+class DelayedCompletionLLM(LLMProvider):
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def stream_chat(self, messages, tools=None, model=None, think=True, temperature=None):
+        self.calls += 1
+        if self.calls < 4:
+            yield LLMStreamEvent(kind="thinking", text="I will calculate the result.")
+            yield LLMStreamEvent(
+                kind="done",
+                completion_tokens=2048,
+                metrics={"done_reason": "length"},
+            )
+            return
+
+        assert "Return the concise final answer" in messages[-1].content
+        yield LLMStreamEvent(kind="text", text="Projects over the requested duration: Alpha.")
+        yield LLMStreamEvent(
+            kind="done",
+            completion_tokens=12,
+            metrics={"done_reason": "stop"},
+        )
+
+    async def complete_text(self, messages, model=None, think=False) -> str:
+        return ""
+
+    async def list_models(self):
+        return []
+
+
+class CancellableLLM(LLMProvider):
+    def __init__(self) -> None:
+        self.calls = 0
+        self.started = asyncio.Event()
+        self.cancelled = asyncio.Event()
+
+    async def stream_chat(self, messages, tools=None, model=None, think=True, temperature=None):
+        self.calls += 1
+        if self.calls == 1:
+            self.started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                self.cancelled.set()
+        yield LLMStreamEvent(kind="text", text="Finished after restart.")
+        yield LLMStreamEvent(kind="done", prompt_tokens=10, completion_tokens=5)
+
+    async def complete_text(self, messages, model=None, think=False) -> str:
+        return ""
+
+    async def list_models(self):
+        return []
+
+
 @pytest.mark.asyncio
 async def test_subagent_spawn_wakeup_and_workflow(tmp_path: Path):
     ws = tmp_path / "ws"
@@ -110,9 +195,97 @@ async def test_subagent_spawn_wakeup_and_workflow(tmp_path: Path):
     sub_actor = orch._actors[sess.id][sub.id]
     sub_tool_names = {t["function"]["name"] for t in orch.tool_registry.to_ollama_tools(sub_actor.run_ctx)}
     assert "update_steps" not in sub_tool_names
-    _, blocked = await orch.tool_registry.execute(
+    result = await orch.tool_registry.execute(
         sub_actor.run_ctx,
         ToolCall(name="update_steps", arguments={"steps": [{"title": "hijack", "status": "in_progress"}]}),
     )
-    assert blocked is True
+    assert result.is_error is True
+    await orch.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_length_limited_response_continues_before_session_finishes(tmp_path: Path):
+    llm = LengthLimitedLLM()
+    orch = AgentOrchestrator(llm=llm)
+    session = orch.create_session(
+        title="Length limited response",
+        workspace_path=str(tmp_path),
+        approval_mode="auto",
+    )
+
+    await orch.submit_user_message(session.id, "Provide a detailed result.")
+    actor = orch._ensure_coordinator(session.id)
+    for _ in range(100):
+        if session.status == "idle" and llm.calls >= 2:
+            break
+        await asyncio.sleep(0.01)
+
+    assistant_messages = [
+        message for message in actor.messages if message.role == "assistant"
+    ]
+    assert llm.calls == 2
+    assert assistant_messages[-1].content == "Partial answer. Complete answer."
+    assert any(
+        message.role == "user" and "Return the concise final answer" in message.content
+        for message in llm.continuation_messages
+    )
+    assert session.status == "idle"
+    await orch.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_length_limited_response_continues_until_concise_result(tmp_path: Path):
+    llm = DelayedCompletionLLM()
+    orch = AgentOrchestrator(llm=llm)
+    session = orch.create_session(
+        title="Delayed completion",
+        workspace_path=str(tmp_path),
+        approval_mode="auto",
+    )
+
+    await orch.submit_user_message(session.id, "List projects over 500 days.")
+    actor = orch._ensure_coordinator(session.id)
+    for _ in range(100):
+        if session.status == "idle" and llm.calls >= 4:
+            break
+        await asyncio.sleep(0.01)
+
+    assistant_messages = [
+        message for message in actor.messages if message.role == "assistant"
+    ]
+    assert llm.calls == 4
+    assert assistant_messages[-1].content == "Projects over the requested duration: Alpha."
+    assert "response may be incomplete" not in assistant_messages[-1].content.lower()
+    await orch.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_stop_session_cancels_active_turn_and_keeps_coordinator_available(tmp_path: Path):
+    llm = CancellableLLM()
+    orch = AgentOrchestrator(llm=llm)
+    session = orch.create_session(
+        title="Cancelable session",
+        workspace_path=str(tmp_path),
+        approval_mode="auto",
+    )
+
+    await orch.submit_user_message(session.id, "Start a long response.")
+    actor = orch._ensure_coordinator(session.id)
+    await asyncio.wait_for(llm.started.wait(), timeout=1)
+
+    await orch.stop_session(session.id)
+
+    assert llm.cancelled.is_set()
+    assert session.status == "idle"
+    assert not actor.stopped
+    assert not actor.is_processing
+
+    await orch.submit_user_message(session.id, "Start a fresh response.")
+    for _ in range(100):
+        if session.status == "idle" and llm.calls == 2:
+            break
+        await asyncio.sleep(0.01)
+
+    assert llm.calls == 2
+    assert session.status == "idle"
     await orch.shutdown()
